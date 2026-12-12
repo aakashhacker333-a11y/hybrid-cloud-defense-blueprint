@@ -1,0 +1,261 @@
+# Hybrid Cloud Layered Firewall Policy Specification
+# Covers Stateful Inspection and Layer-7 Application Filtering across 4 trust boundaries.
+
+zones:
+  internet:
+    cidr: "0.0.0.0/0"
+    trust_level: untrusted
+  onprem_dmz:
+    cidr: "172.16.10.0/24"
+    trust_level: semi_trusted
+  onprem_corp_lan:
+    cidr: "10.10.20.0/24"
+    trust_level: internal_user
+  onprem_app:
+    cidr: "10.10.30.0/24"
+    trust_level: internal_workload
+  onprem_db:
+    cidr: "10.10.40.0/24"
+    trust_level: restricted_data
+  onprem_soc_mgmt:
+    cidr: "10.10.99.0/24"
+    trust_level: management_soc
+  cloud_vpc_public:
+    cidr: "10.50.1.0/24"
+    trust_level: cloud_edge
+  cloud_vpc_app:
+    cidr: "10.50.20.0/23"
+    trust_level: cloud_workload
+  cloud_vpc_data:
+    cidr: "10.50.40.0/24"
+    trust_level: restricted_data
+
+boundaries:
+  - id: B1_Internet_to_DMZ
+    name: "Internet <-> On-Premises Perimeter NGFW / WAF"
+    enforcement_point: "Perimeter NGFW (HA Pair) + Inline NIPS"
+    rules:
+      - rule_id: FW-B1-01
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "0.0.0.0/0"
+        dest_cidr: "172.16.10.0/24"
+        protocol: TCP
+        ports: [443]
+        stateful: true
+        app_layer_filter: "TLS 1.3 inspection + OWASP CRS v4 WAF + HTTP/2 protocol validation"
+        description: "Permit HTTPS traffic only to DMZ reverse-proxy/WAF VIPs."
+        logging: true
+      - rule_id: FW-B1-02
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "0.0.0.0/0"
+        dest_cidr: "172.16.10.25/32"
+        protocol: TCP
+        ports: [25]
+        stateful: true
+        app_layer_filter: "SMTP STARTTLS + SEG SPF/DKIM/DMARC + Zero-Day Sandbox inspection"
+        description: "Permit inbound SMTP only to Secure Email Gateway (SEG) in DMZ."
+        logging: true
+      - rule_id: FW-B1-03
+        action: ALLOW
+        direction: BIDIRECTIONAL
+        source_cidr: "198.51.100.10/32"
+        dest_cidr: "172.16.10.5/32"
+        protocol: UDP
+        ports: [500, 4500]
+        stateful: true
+        app_layer_filter: "IKEv2 / IPsec ESP tunnel termination to AWS Transit Gateway"
+        description: "Site-to-Site IPsec VPN peer between On-Premises VPN Gateway and AWS."
+        logging: true
+      - rule_id: FW-B1-99
+        action: DENY
+        direction: INBOUND
+        source_cidr: "0.0.0.0/0"
+        dest_cidr: "172.16.10.0/24"
+        protocol: ANY
+        ports: ["ANY"]
+        stateful: true
+        app_layer_filter: "Default deny with threat-intel drop logging"
+        description: "Explicitly block all other inbound traffic including SSH/RDP/raw HTTP."
+        logging: true
+
+  - id: B2_DMZ_to_Internal
+    name: "On-Premises DMZ <-> Internal Subnets (App, DB, Corp LAN, SOC)"
+    enforcement_point: "Internal Segmentation Firewall + Passive/Inline Suricata"
+    rules:
+      - rule_id: FW-B2-01
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "172.16.10.0/24"
+        dest_cidr: "10.10.30.0/24"
+        protocol: TCP
+        ports: [8443]
+        stateful: true
+        app_layer_filter: "mTLS API schema validation + JWT verification"
+        description: "DMZ reverse proxy forwards authenticated API requests to Internal App Tier."
+        logging: true
+      - rule_id: FW-B2-02
+        action: DENY
+        direction: INBOUND
+        source_cidr: "172.16.10.0/24"
+        dest_cidr: "10.10.40.0/24"
+        protocol: ANY
+        ports: ["ANY"]
+        stateful: true
+        app_layer_filter: "Zero-trust segmentation barrier"
+        description: "Strictly prohibit DMZ hosts from reaching Restricted DB Subnet directly."
+        logging: true
+      - rule_id: FW-B2-03
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "10.10.30.0/24"
+        dest_cidr: "10.10.40.0/24"
+        protocol: TCP
+        ports: [5432]
+        stateful: true
+        app_layer_filter: "PostgreSQL TLS protocol inspection + parameterized query enforcement"
+        description: "Internal App Tier connects to Internal DB Tier on PostgreSQL TLS."
+        logging: true
+      - rule_id: FW-B2-04
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "10.10.20.0/24"
+        dest_cidr: "10.10.99.10/32"
+        protocol: TCP
+        ports: [22, 3389]
+        stateful: true
+        app_layer_filter: "MFA-enforced Bastion / PAM session recording"
+        description: "Admin access from Corporate LAN restricted to SOC/PAM Bastion only."
+        logging: true
+      - rule_id: FW-B2-05
+        action: ALLOW
+        direction: OUTBOUND
+        source_cidr: "10.10.20.0/24"
+        dest_cidr: "0.0.0.0/0"
+        protocol: TCP
+        ports: [443]
+        stateful: true
+        app_layer_filter: "Explicit Secure Web Gateway (SWG) URL filtering + TLS DLP + Sandbox"
+        description: "Corporate LAN internet egress forced through SWG proxy with malware inspection."
+        logging: true
+      - rule_id: FW-B2-99
+        action: DENY
+        direction: ANY
+        source_cidr: "10.10.0.0/16"
+        dest_cidr: "10.10.0.0/16"
+        protocol: ANY
+        ports: ["ANY"]
+        stateful: true
+        app_layer_filter: "East-West micro-segmentation default deny"
+        description: "Block unauthorized lateral movement across internal VLANs."
+        logging: true
+
+  - id: B3_OnPrem_to_Cloud_Hybrid
+    name: "On-Premises Core <-> Hybrid Tunnel <-> AWS Transit & Network Firewall"
+    enforcement_point: "AWS Transit Gateway + AWS Network Firewall (Inspection VPC)"
+    rules:
+      - rule_id: FW-B3-01
+        action: ALLOW
+        direction: BIDIRECTIONAL
+        source_cidr: "10.10.30.0/24"
+        dest_cidr: "10.50.20.0/23"
+        protocol: TCP
+        ports: [443, 8443]
+        stateful: true
+        app_layer_filter: "AWS Network Firewall Suricata L7 HTTP/TLS SNI + API allowlist"
+        description: "Authenticated microservice sync between On-Prem App Tier and Cloud App VPC."
+        logging: true
+      - rule_id: FW-B3-02
+        action: ALLOW
+        direction: OUTBOUND
+        source_cidr: "10.10.99.0/24"
+        dest_cidr: "10.50.20.0/23"
+        protocol: TCP
+        ports: [443, 514]
+        stateful: true
+        app_layer_filter: "SIEM/EDR telemetry ingestion (TLS syslog + GuardDuty/CloudTrail sync)"
+        description: "SOC telemetry & Wazuh HIDS synchronization across hybrid boundary."
+        logging: true
+      - rule_id: FW-B3-03
+        action: DENY
+        direction: INBOUND
+        source_cidr: "172.16.10.0/24"
+        dest_cidr: "10.50.0.0/16"
+        protocol: ANY
+        ports: ["ANY"]
+        stateful: true
+        app_layer_filter: "Block DMZ-to-Cloud bypass"
+        description: "Prevent compromised DMZ hosts from traversing hybrid tunnel into Cloud VPC."
+        logging: true
+      - rule_id: FW-B3-99
+        action: DENY
+        direction: ANY
+        source_cidr: "10.10.0.0/16"
+        dest_cidr: "10.50.0.0/16"
+        protocol: ANY
+        ports: ["ANY"]
+        stateful: true
+        app_layer_filter: "Default deny on hybrid transit link"
+        description: "Reject any non-whitelisted cross-environment protocols (SMB/445, RDP, Telnet)."
+        logging: true
+
+  - id: B4_Cloud_VPC_Segments
+    name: "AWS Cloud VPC Boundaries (Public ALB -> Private App -> Isolated Data)"
+    enforcement_point: "AWS WAF + ALB + VPC Security Groups + Network ACLs + PrivateLink"
+    rules:
+      - rule_id: FW-B4-01
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "0.0.0.0/0"
+        dest_cidr: "10.50.1.0/24"
+        protocol: TCP
+        ports: [443]
+        stateful: true
+        app_layer_filter: "AWS WAFv2 Managed Rules (SQLi, XSS, Bot Control, Rate Limit 1000/5m)"
+        description: "Public HTTPS ingress permitted solely to AWS WAF + ALB in Public Subnet."
+        logging: true
+      - rule_id: FW-B4-02
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "10.50.1.0/24"
+        dest_cidr: "10.50.20.0/23"
+        protocol: TCP
+        ports: [8443]
+        stateful: true
+        app_layer_filter: "ALB target group mTLS + IAM/Cognito JWT validation"
+        description: "ALB routes validated HTTPS traffic to Private Cloud App containers/EC2."
+        logging: true
+      - rule_id: FW-B4-03
+        action: ALLOW
+        direction: INBOUND
+        source_cidr: "10.50.20.0/23"
+        dest_cidr: "10.50.40.0/24"
+        protocol: TCP
+        ports: [5432]
+        stateful: true
+        app_layer_filter: "RDS IAM DB Auth + TLS 1.3 enforced"
+        description: "Private App Tier communicates with Isolated Cloud RDS/Aurora Data Subnet."
+        logging: true
+      - rule_id: FW-B4-04
+        action: ALLOW
+        direction: OUTBOUND
+        source_cidr: "10.50.20.0/23"
+        dest_cidr: "10.50.40.0/24"
+        protocol: TCP
+        ports: [443]
+        stateful: true
+        app_layer_filter: "AWS PrivateLink VPC Endpoints (S3, DynamoDB, SSM, KMS) - no IGW egress"
+        description: "Cloud workloads access AWS APIs privately without traversing public Internet."
+        logging: true
+      - rule_id: FW-B4-99
+        action: DENY
+        direction: INBOUND
+        source_cidr: "0.0.0.0/0"
+        dest_cidr: "10.50.20.0/22"
+        protocol: ANY
+        ports: ["ANY"]
+        stateful: false
+        app_layer_filter: "Stateless NACL + Stateful Security Group default deny"
+        description: "Explicitly deny all direct internet access to Private App and Data subnets."
+        logging: true

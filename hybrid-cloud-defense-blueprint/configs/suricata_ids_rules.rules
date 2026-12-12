@@ -1,0 +1,20 @@
+# Suricata NIDS/NIPS Rules for Hybrid Cloud Inspection
+# Deployed on: On-Premises Perimeter/Internal NIPS & AWS Network Firewall Inspection VPC
+
+# 1. Detect/Drop unauthorized lateral SMB (445) or RDP (3389) from DMZ toward Internal or Cloud
+drop tcp 172.16.10.0/24 any -> [10.10.0.0/16,10.50.0.0/16] [445,3389,135] (msg:"HYBRID-NIPS Lateral Pivot Attempt from DMZ (SMB/RDP/RPC)"; flow:to_server,established; sid:900001; rev:1; classtype:attempted-admin;)
+
+# 2. Detect SSH brute-force / lateral scan across internal/cloud boundaries
+alert tcp any any -> [10.10.0.0/16,10.50.0.0/16] 22 (msg:"HYBRID-NIDS High-Rate SSH Connection Attempt"; flow:to_server; threshold:type both, track by_src, count 8, seconds 30; sid:900002; rev:1; classtype:attempted-recon;)
+
+# 3. Detect Cloud Instance Metadata Service (IMDSv1) SSRF exploitation in HTTP payloads
+drop http any any -> any any (msg:"HYBRID-WAF/IPS AWS IMDSv1 SSRF Payload Detected"; flow:to_server,established; content:"169.254.169.254/latest/meta-data"; nocase; sid:900003; rev:1; classtype:web-application-attack;)
+
+# 4. Detect potential DNS tunneling / data exfiltration via unusually long DNS queries
+alert dns [10.10.0.0/16,10.50.0.0/16] any -> any 53 (msg:"HYBRID-NIDS Suspicious Oversized DNS Query (Possible Tunneling)"; dns.query; content:"."; bsize:>90; sid:900004; rev:1; classtype:policy-violation;)
+
+# 5. Detect unauthorized outbound connection attempt from Restricted Database Subnets
+drop ip [10.10.40.0/24,10.50.40.0/24] any -> ![10.10.30.0/24,10.50.20.0/23,10.10.99.0/24] any (msg:"HYBRID-NIPS Unauthorized Egress from Isolated Database Tier"; sid:900005; rev:1; classtype:trojan-activity;)
+
+# 6. Detect suspicious encoded PowerShell download cradle over HTTP/TLS inspection
+drop http any any -> [10.10.20.0/24,10.10.30.0/24] any (msg:"HYBRID-NIPS Encoded PowerShell Payload Over HTTP"; flow:to_server,established; content:"powershell"; nocase; content:"-enc"; nocase; distance:0; sid:900006; rev:1; classtype:trojan-activity;)
